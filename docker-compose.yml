@@ -1,0 +1,47 @@
+services:
+  api:
+    build: .
+    image: ci-oom-watch:latest
+    container_name: ci-oom-watch
+    ports:
+      - "8000:8000"
+    environment:
+      # 真实部署改为 /sys/fs/cgroup，并放开下面的只读挂载
+      CGROUP_ROOT: /sample-cgroups
+      DB_PATH: /data/oom.db
+      EVIDENCE_DIR: /data/evidence
+      SAMPLE_INTERVAL: "5"
+      SAMPLER_ENABLED: "1"
+    volumes:
+      - oom-data:/data
+      # 本地演示：样例 cgroup 组（普通目录模拟，由 scripts/cgroup_ctl.py 生成）
+      - ./sample-cgroups:/sample-cgroups
+      # 真实环境（宿主机 cgroup v2，只读）：
+      # - /sys/fs/cgroup:/sys/fs/cgroup:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json,urllib.request,sys; sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3))['status']=='ok' else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # 一次性演示容器：与 api 共享样例组目录，跑完即退出
+  demo:
+    image: ci-oom-watch:latest
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      CGROUP_ROOT: /sample-cgroups
+    volumes:
+      - ./sample-cgroups:/sample-cgroups
+    entrypoint: ["python", "-m", "scripts.demo", "--api-base", "http://api:8000", "--cgroup-root", "/sample-cgroups", "--keep-root"]
+    profiles: ["demo"]
+
+volumes:
+  oom-data:

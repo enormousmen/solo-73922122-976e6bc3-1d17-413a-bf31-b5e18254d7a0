@@ -1,0 +1,55 @@
+# CI 构建 OOM 查询 API —— 本地请求样例
+# 假设 API 在 http://localhost:8000，样例 cgroup 根为 ./sample-cgroups
+# 先准备样例组（普通目录模拟 cgroup v2）：
+#   python -m scripts.cgroup_ctl create ./sample-cgroups ci/runner-main 0
+
+### 健康检查
+GET http://localhost:8000/health
+
+### 开工通知（进程启动前，运行器发送）
+# cgroup_id 可选；服务端会自行实测组身份并与该值核对
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-1001",
+  "lifecycle": "start",
+  "cgroup_path": "ci/runner-main",
+  "cgroup_id": 10000
+}
+
+### 构建期间手动触发一次采样（后台每 5s 也会自动采样）
+POST http://localhost:8000/api/v1/admin/sample-now
+
+### 退出通知（进程退出后，运行器发送）
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-1001",
+  "lifecycle": "finish",
+  "cgroup_path": "ci/runner-main",
+  "cgroup_id": 10000
+}
+
+### 查询单个构建的完整证据链（读数、事件、证据文件）
+GET http://localhost:8000/api/v1/builds/build-demo-1001
+
+### 查询全部构建结论
+GET http://localhost:8000/api/v1/builds
+
+### 重复通知不会重置任何状态（再发一次开工通知）
+POST http://localhost:8000/api/v1/notifications
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-1001",
+  "lifecycle": "start",
+  "cgroup_path": "ci/runner-main"
+}
+
+### 换组演示：同路径删组重建后，新组读数不计入旧构建
+# python -m scripts.cgroup_ctl recreate ./sample-cgroups ci/runner-main 5
+POST http://localhost:8000/api/v1/admin/sample-now
+### 旧构建结论保持 unknown/no_oom/oom_occurred 不变，事件中可见 sample_group_replaced
+GET http://localhost:8000/api/v1/builds/build-demo-1001
