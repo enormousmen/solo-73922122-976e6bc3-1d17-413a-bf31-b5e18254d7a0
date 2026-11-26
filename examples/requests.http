@@ -53,3 +53,78 @@ Content-Type: application/json
 POST http://localhost:8000/api/v1/admin/sample-now
 ### 旧构建结论保持 unknown/no_oom/oom_occurred 不变，事件中可见 sample_group_replaced
 GET http://localhost:8000/api/v1/builds/build-demo-1001
+
+### =====================================================================
+### 内存回收（memory.reclaim + 请求号幂等）
+### =====================================================================
+### 前置：构建已发过 start 通知，服务端持有“原组”路径与 cgroup_id。
+### 模拟组可先准备：
+###   python -m scripts.cgroup_ctl ensure ./sample-cgroups ci/reclaim-demo 0
+###   并对 build-demo-2002 发一次 start 通知（路径 ci/reclaim-demo）
+
+### 申请回收：构建号 + 目标字节数 + 请求号
+POST http://localhost:8000/api/v1/reclaims
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-2002",
+  "target_bytes": 268435456,
+  "request_id": "req-20261126-0001"
+}
+
+### 也可以把请求号放在标准幂等头里（请求体省略 request_id）
+POST http://localhost:8000/api/v1/reclaims
+Content-Type: application/json
+Idempotency-Key: req-20261126-0002
+
+{
+  "build_id": "build-demo-2002",
+  "target_bytes": 134217728
+}
+
+### REST 嵌套写法（构建号取自路径，请求号走 X-Request-Id 头）
+POST http://localhost:8000/api/v1/builds/build-demo-2002/reclaim
+Content-Type: application/json
+X-Request-Id: req-20261126-0003
+
+{
+  "target_bytes": 4096
+}
+
+### 按请求号查询回收结果
+### status: completed | target_not_reached(EAGAIN) | cancelled |
+###         group_replaced | group_not_found | identity_missing |
+###         failed | writing(在途) | unknown(重启后结果未知)
+GET http://localhost:8000/api/v1/reclaims/req-20261126-0001
+
+### 同号重送（参数完全一致）：200 返回首次结果，不会再次写入
+POST http://localhost:8000/api/v1/reclaims
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-2002",
+  "target_bytes": 268435456,
+  "request_id": "req-20261126-0001"
+}
+
+### 同号但改了 target_bytes：409 Conflict
+POST http://localhost:8000/api/v1/reclaims
+Content-Type: application/json
+
+{
+  "build_id": "build-demo-2002",
+  "target_bytes": 999999999,
+  "request_id": "req-20261126-0001"
+}
+
+### EAGAIN 演示：给模拟组放 EAGAIN 钩子后再发起回收
+###   python -m scripts.cgroup_ctl eagain ./sample-cgroups ci/reclaim-demo on
+### 此时响应 status=target_not_reached，message 说明“回收未达目标，可能已释放部分内存”
+
+### 慢写入并发演示（模拟 2 秒回收写入）：
+###   python -m scripts.cgroup_ctl delay ./sample-cgroups ci/reclaim-demo 2
+### 写入期间仍可正常调用 finish 通知、sample-now 与 GET 查询（状态 writing）
+
+### 回收请求列表（运维/演示）
+GET http://localhost:8000/api/v1/reclaims
+

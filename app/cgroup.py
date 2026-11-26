@@ -46,7 +46,7 @@ class CgroupReader:
     def root(self) -> Path:
         return self._root
 
-    def _resolve_group_dir(self, rel_path: str) -> Path:
+    def resolve_group_dir(self, rel_path: str) -> Path:
         """把相对路径解析到 cgroup 根之下，禁止路径穿越。"""
         rel = PurePosixPath(rel_path)
         if rel.is_absolute():
@@ -59,6 +59,9 @@ class CgroupReader:
         if group_dir != self._root and self._root not in group_dir.parents:
             raise ValueError(f"cgroup 路径越界: {rel_path!r}")
         return group_dir
+
+    # 向后兼容的内部别名
+    _resolve_group_dir = resolve_group_dir
 
     @staticmethod
     def parse_events_local(raw: str) -> dict[str, int]:

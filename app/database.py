@@ -55,7 +55,44 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (build_id) REFERENCES builds(build_id)
 );
 CREATE INDEX IF NOT EXISTS idx_events_build ON events(build_id, id);
+
+-- 内存回收请求（请求号 = 幂等键）。
+-- request_id 主键从数据库层面保证同一请求号只有一行、至多一次写入。
+-- status 处于 accepted/writing 时进程崩溃，重启后一律恢复为 unknown。
+CREATE TABLE IF NOT EXISTS reclaim_requests (
+    request_id       TEXT PRIMARY KEY,
+    build_id         TEXT NOT NULL,
+    target_bytes     INTEGER NOT NULL,
+    cgroup_path      TEXT,
+    cgroup_id        INTEGER,
+    status           TEXT NOT NULL,
+    errno            INTEGER,
+    error_code       TEXT,
+    message          TEXT,
+    written_bytes    INTEGER,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_write_at TEXT,
+    updated_at       TEXT,
+    completed_at     TEXT,
+    FOREIGN KEY (build_id) REFERENCES builds(build_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reclaim_build ON reclaim_requests(build_id);
+CREATE INDEX IF NOT EXISTS idx_reclaim_status ON reclaim_requests(status);
 """
+
+# update_reclaim_request 只允许更新这些列，避免调用方拼接出任意列名
+_RECLAIM_UPDATABLE_COLUMNS = {
+    "status",
+    "errno",
+    "error_code",
+    "message",
+    "written_bytes",
+    "cgroup_path",
+    "cgroup_id",
+    "started_write_at",
+    "updated_at",
+    "completed_at",
+}
 
 
 class Database:
@@ -214,3 +251,118 @@ class Database:
             "SELECT * FROM events WHERE build_id=? ORDER BY id", (build_id,)
         ) as cur:
             return list(await cur.fetchall())
+
+    # ---------- reclaim requests（请求号幂等）----------
+
+    async def insert_reclaim_request(
+        self,
+        *,
+        request_id: str,
+        build_id: str,
+        target_bytes: int,
+        status: str,
+        message: str | None = None,
+        cgroup_path: str | None = None,
+        cgroup_id: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """插入回收请求。request_id 冲突时由主键约束抛 IntegrityError。"""
+        await self.conn.execute(
+            """
+            INSERT INTO reclaim_requests(
+                request_id, build_id, target_bytes, status, message,
+                cgroup_path, cgroup_id, error_code, updated_at, completed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                    CASE WHEN ? IN ('accepted','writing') THEN NULL
+                         ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
+            """,
+            (
+                request_id,
+                build_id,
+                target_bytes,
+                status,
+                message,
+                cgroup_path,
+                cgroup_id,
+                error_code,
+                status,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_reclaim_request(self, request_id: str) -> aiosqlite.Row | None:
+        async with self.conn.execute(
+            "SELECT * FROM reclaim_requests WHERE request_id=?", (request_id,)
+        ) as cur:
+            return await cur.fetchone()
+
+    async def list_reclaim_requests(self, limit: int = 200) -> list[aiosqlite.Row]:
+        async with self.conn.execute(
+            "SELECT * FROM reclaim_requests ORDER BY rowid DESC LIMIT ?", (limit,)
+        ) as cur:
+            return list(await cur.fetchall())
+
+    async def list_inflight_reclaim_requests(self) -> list[aiosqlite.Row]:
+        async with self.conn.execute(
+            "SELECT * FROM reclaim_requests WHERE status IN ('accepted','writing') ORDER BY rowid"
+        ) as cur:
+            return list(await cur.fetchall())
+
+    async def transition_reclaim_to_writing(self, request_id: str) -> bool:
+        """accepted -> writing 的条件迁移。
+
+        只有该请求仍停留在 accepted 时才成功。提交成功后意味着
+        “写入即将发生”的标记已持久化；此后崩溃，重启必须判为结果未知。
+        """
+        cur = await self.conn.execute(
+            """
+            UPDATE reclaim_requests
+            SET status='writing',
+                started_write_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE request_id=? AND status='accepted'
+            """,
+            (request_id,),
+        )
+        await self.conn.commit()
+        return cur.rowcount == 1
+
+    async def update_reclaim_request(self, request_id: str, **fields) -> None:
+        """更新回收请求行；列名必须在白名单内。"""
+        if not fields:
+            return
+        bad = set(fields) - _RECLAIM_UPDATABLE_COLUMNS
+        if bad:
+            raise ValueError(f"不允许更新的 reclaim 列: {sorted(bad)}")
+        assignments = ", ".join(f"{key}=?" for key in fields)
+        values = list(fields.values()) + [request_id]
+        await self.conn.execute(
+            f"UPDATE reclaim_requests SET {assignments} WHERE request_id=?",
+            values,
+        )
+        await self.conn.commit()
+
+    async def finish_reclaim_request(
+        self,
+        request_id: str,
+        *,
+        status: str,
+        message: str,
+        errno: int | None = None,
+        error_code: str | None = None,
+        written_bytes: int | None = None,
+    ) -> None:
+        """落最终结果（终态），并写 completed_at。"""
+        await self.conn.execute(
+            """
+            UPDATE reclaim_requests
+            SET status=?, message=?, errno=?, error_code=?, written_bytes=?,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                completed_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE request_id=?
+            """,
+            (status, message, errno, error_code, written_bytes, request_id),
+        )
+        await self.conn.commit()

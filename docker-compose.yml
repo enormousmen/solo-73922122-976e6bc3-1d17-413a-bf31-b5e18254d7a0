@@ -1,12 +1,31 @@
 services:
+  # 一次性初始化：在绑定挂载的 ./sample-cgroups 下幂等创建模拟 cgroup 组
+  # （普通目录 + .cgroup_id 代际文件 + memory.events.local + 空 memory.reclaim）
+  init-groups:
+    image: ci-oom-watch:latest
+    build: .
+    container_name: ci-oom-init-groups
+    volumes:
+      - ./sample-cgroups:/sample-cgroups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        python -m scripts.cgroup_ctl ensure /sample-cgroups ci/runner-main 0 &&
+        python -m scripts.cgroup_ctl ensure /sample-cgroups ci/reclaim-demo 0
+    restart: "no"
+
   api:
     build: .
     image: ci-oom-watch:latest
     container_name: ci-oom-watch
+    depends_on:
+      init-groups:
+        condition: service_completed_successfully
     ports:
       - "8000:8000"
     environment:
-      # 真实部署改为 /sys/fs/cgroup，并放开下面的只读挂载
+      # 真实部署改为 /sys/fs/cgroup，并放开下面的只读挂载；
+      # 回收功能需要对 memory.reclaim 的写权限（演示用可写模拟目录）。
       CGROUP_ROOT: /sample-cgroups
       DB_PATH: /data/oom.db
       EVIDENCE_DIR: /data/evidence
@@ -14,10 +33,10 @@ services:
       SAMPLER_ENABLED: "1"
     volumes:
       - oom-data:/data
-      # 本地演示：样例 cgroup 组（普通目录模拟，由 scripts/cgroup_ctl.py 生成）
+      # 本地演示：样例 cgroup 组（普通目录模拟，由 init-groups 幂等创建）
       - ./sample-cgroups:/sample-cgroups
-      # 真实环境（宿主机 cgroup v2，只读）：
-      # - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      # 真实环境（宿主机 cgroup v2；若要用 memory.reclaim 需可写挂载）：
+      # - /sys/fs/cgroup:/sys/fs/cgroup
     healthcheck:
       test:
         [
@@ -30,7 +49,7 @@ services:
       timeout: 3s
       retries: 5
 
-  # 一次性演示容器：与 api 共享样例组目录，跑完即退出
+  # 一次性演示容器：与 api 共享样例组目录，跑完 OOM + 回收全部场景即退出
   demo:
     image: ci-oom-watch:latest
     depends_on:
